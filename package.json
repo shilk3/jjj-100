@@ -1,0 +1,16 @@
+{
+  "name": "hottest100-bingo",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test",
+    "dev": "node scripts/dev.mjs"
+  },
+  "dependencies": {
+    "hono": "^4",
+    "pg": "^8"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}
