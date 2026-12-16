@@ -43,10 +43,13 @@ Outside the countdown window it does nothing.
 
 ## Architecture
 
+Live at **https://hottest100-bingo.vercel.app** (Vercel project `hottest100-bingo`, team `shilkteam`).
+
+
 | Piece | Where |
 | --- | --- |
 | Postgres (`db/schema.sql`) | Neon project `hottest100-bingo` (`patient-mouse-90309345`, Singapore) |
-| Every-minute poll trigger + `poller` function | Neon Functions |
+| `poller` function + `countdown-poll` trigger (cron `* 0-13 23 1 *`, UTC) | Neon Functions on branch `br-jolly-bread-bih56g5l`. Function env: `POLL_URL`, `POLL_SECRET` |
 | Web page (`web/`) + API (`api/`, `lib/`) | Vercel (static files + one Node function, Hono) |
 
 ### Environment variables (Vercel)
