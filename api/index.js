@@ -1,4 +1,5 @@
-// Vercel serverless entry: every /api/* request goes to the Hono app.
+// Vercel serverless entry. vercel.json rewrites every /api/* request here;
+// the original path is kept, so Hono routes on it.
 import { handle } from 'hono/vercel';
 import app from '../lib/app.js';
 
