@@ -61,6 +61,17 @@ header.top { display: flex; align-items: center; justify-content: space-between;
 .banner b { font-family: var(--display); font-weight: 400; letter-spacing: .3px; }
 .clock { font-variant-numeric: tabular-nums; }
 
+/* Song / artist card switcher */
+.seg { display: inline-flex; background: var(--bg2); border: 1px solid var(--line); border-radius: 999px; padding: 3px; margin-bottom: 12px; }
+.seg button { border: 0; background: transparent; color: var(--muted); font-weight: 700; padding: 7px 16px; border-radius: 999px; }
+.seg button.on { background: linear-gradient(90deg, var(--hot), var(--hot2)); color: #1a0d05; }
+.seg button.on .muted { color: #4a2a10; }
+
+.banner.late { border-color: var(--sel); background: #7c6cff1f; }
+.cell.artist .t { font-size: 13px; -webkit-line-clamp: 4; }
+.song:disabled { cursor: default; }
+.song:disabled:hover { background: transparent; }
+
 /* Board */
 .boardlayout { display: grid; grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr); gap: 18px; align-items: start; }
 .board { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 6px; }
@@ -148,6 +159,7 @@ header.top { display: flex; align-items: center; justify-content: space-between;
   .songlist { max-height: 50vh; }
   .cell .t { font-size: 10.5px; }
   .cell .a { font-size: 9px; -webkit-line-clamp: 1; }
+  .cell.artist .t { font-size: 11px; }
   .cell { padding: 4px; border-radius: 8px; }
   .board { gap: 4px; }
   .bar { display: none; }

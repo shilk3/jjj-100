@@ -52,3 +52,27 @@ test('empty squares never count', () => {
   assert.equal(s.hits, 0);
   assert.equal(s.bingoAt, null);
 });
+
+import { artistList, playArtistKeys } from '../lib/match.js';
+
+test('artist list: features count, triple j is not an artist, Aussie flag follows the lead artist', () => {
+  const list = artistList([
+    { id: 1, artists: ['Justice', 'Tame Impala', 'SZA'], aus: false },
+    { id: 2, artists: ['Tame Impala', 'triple j'], aus: true },
+    { id: 3, artists: ['Spacey Jane'], aus: true },
+  ]);
+  const by = Object.fromEntries(list.map((a) => [a.key, a]));
+  assert.equal(by['tame impala'].songs, 2);
+  assert.equal(by['tame impala'].aus, true);
+  assert.equal(by.sza.aus, false);
+  assert.equal(by['triple j'], undefined);
+});
+
+test('artist keys for a play: voting-list credits when matched, else the play credit', () => {
+  const songArtists = new Map([[2, ['Justice', 'Tame Impala', 'SZA']]]);
+  assert.deepEqual(playArtistKeys({ songId: 2, artist: 'Justice' }, songArtists).sort(), ['justice', 'sza', 'tame impala']);
+  const keys = playArtistKeys({ songId: null, artist: 'Becca Hatch' }, songArtists);
+  assert.ok(keys.includes('becca hatch'));
+  const multi = playArtistKeys({ songId: null, artist: 'Angus & Julia Stone' }, songArtists);
+  assert.ok(multi.includes('angus and julia stone'));
+});

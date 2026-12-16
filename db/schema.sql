@@ -40,6 +40,11 @@ CREATE TABLE IF NOT EXISTS players (
   name        text NOT NULL,
   token       text NOT NULL,
   board       integer[] NOT NULL DEFAULT '{}', -- 25 song ids, row-major; 0 = empty
+  artist_board text[] NOT NULL DEFAULT '{}',   -- 25 artist keys (normalised names); '' = empty
+  -- When the boards were locked. Only plays at/after this count for the player.
+  -- Early joiners lock at countdown_start; late joiners lock themselves in.
+  locked_at   timestamptz,
+  lock_checked boolean NOT NULL DEFAULT false, -- settled at countdown start (or joined late)
   created_at  timestamptz NOT NULL DEFAULT now(),
   UNIQUE (game_code, name)
 );
@@ -54,9 +59,23 @@ CREATE TABLE IF NOT EXISTS marks (
   PRIMARY KEY (game_code, song_id)
 );
 
+-- Host overrides for the artist sheet.
+CREATE TABLE IF NOT EXISTS artist_marks (
+  game_code  text NOT NULL REFERENCES games(code) ON DELETE CASCADE,
+  artist_key text NOT NULL,
+  marked     boolean NOT NULL,
+  marked_at  timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (game_code, artist_key)
+);
+
 -- Hottest 100 of 2026: Saturday 23 January 2027, 12pm AEDT (01:00 UTC).
 -- Boards lock at countdown_start. Plays between start and end count.
 INSERT INTO settings (key, value) VALUES
   ('countdown_start', '2027-01-23T01:00:00Z'),
   ('countdown_end',   '2027-01-23T12:00:00Z')
 ON CONFLICT (key) DO NOTHING;
+
+-- Migration for databases created before the artist sheet existed.
+ALTER TABLE players ADD COLUMN IF NOT EXISTS artist_board text[] NOT NULL DEFAULT '{}';
+ALTER TABLE players ADD COLUMN IF NOT EXISTS locked_at timestamptz;
+ALTER TABLE players ADD COLUMN IF NOT EXISTS lock_checked boolean NOT NULL DEFAULT false;

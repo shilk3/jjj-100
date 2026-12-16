@@ -67,27 +67,47 @@ const store = {
   setGame(code, patch) { const d = this.load(); d.games[code] = { ...(d.games[code] || {}), ...patch }; this.save(d); },
 };
 
-// --------------------------------------------------------------- songs ----
+// ------------------------------------------------------------- catalog ----
+// Two sheets: songs (ids) and artists (normalised-name keys).
 let songs = null; // Map id -> {id,title,artist,aus,key}
 let songArr = [];
-async function loadSongs() {
+let artists = null; // Map key -> {key,name,songs,aus,search}
+let artistArr = [];
+async function loadCatalog() {
   if (songs) return;
-  const rows = await api('/songs');
-  songArr = rows.map(([id, title, artist, aus]) => ({ id, title, artist, aus: !!aus, key: fold(title + ' ' + artist) }));
+  const [srows, arows] = await Promise.all([api('/songs'), api('/artists')]);
+  songArr = srows.map(([id, title, artist, aus]) => ({ id, title, artist, aus: !!aus, search: fold(title + ' ' + artist) }));
   songs = new Map(songArr.map((s) => [s.id, s]));
+  artistArr = arows.map(([key, name, n, aus]) => ({ key, name, songs: n, aus: !!aus, search: fold(name) }));
+  artists = new Map(artistArr.map((a) => [a.key, a]));
 }
+
+const shortTitle = (t) => t.replace(/\s*\[triple j Like A Version.*?\]/i, ' (LAV)');
+const SHEETS = {
+  songs: {
+    label: 'Songs', icon: '🎵', empty: 0, noun: 'song',
+    items: () => songArr, get: (id) => songs.get(id), id: (s) => s.id,
+    title: (s) => shortTitle(s.title), sub: (s) => s.artist,
+  },
+  artists: {
+    label: 'Artists', icon: '🎤', empty: '', noun: 'artist',
+    items: () => artistArr, get: (k) => artists.get(k), id: (a) => a.key,
+    title: (a) => a.name, sub: (a) => `${a.songs} song${a.songs > 1 ? 's' : ''} on the list`,
+  },
+};
 
 // --------------------------------------------------------------- state ----
 const S = {
   code: null,
   data: null,       // game state from API
-  board: null,      // my board while editing
+  boards: null,     // {songs: [...25], artists: [...25]} while editing
+  sheet: 'songs',   // which sheet is showing
   sel: null,        // selected cell index
   tab: 'board',
   q: '',
-  filter: 'all',    // all | aus | mine-free
+  filter: 'all',    // all | aus | free
   hostQ: '',
-  seenPlayed: new Set(),
+  seenHits: new Set(),
   timer: null,
   clock: null,
   saveTimer: null,
@@ -124,7 +144,7 @@ function renderHome() {
     <header class="top"><a class="brand" href="#/">HOTTEST 100 <span>BINGO</span></a></header>
     <section class="hero">
       <h1>Hottest 100 <span>Bingo</span></h1>
-      <p>Everyone picks 25 songs from the voting list for a 5×5 card. Songs tick off automatically as they're played in the countdown. The first person to complete a line wins.</p>
+      <p>Fill two 5×5 cards from the voting list: one with 25 songs, one with 25 artists. They tick off automatically as triple j plays them in the countdown. First to complete a line on either card wins it.</p>
     </section>
     <div class="homegrid">
       <form class="card" id="create">
@@ -143,9 +163,10 @@ function renderHome() {
     ${mine.length ? `<div class="mygames"><div class="section-title">Your games</div>${mine.map(([code, g]) => `<a href="#/g/${esc(code)}">${esc(g.name || code)} · ${esc(code)}</a>`).join('')}</div>` : ''}
     <ol class="steps">
       <li>Create a game and send the invite link to your friends.</li>
-      <li>Everyone fills a 5×5 board from the official voting list. Boards stay hidden from each other until the countdown starts.</li>
-      <li>Boards lock when the countdown starts. Songs tick off live as triple j plays them.</li>
-      <li>First to get a full row, column or diagonal wins.</li>
+      <li>Everyone fills a song card (25 different songs) and an artist card (25 different artists) from the official voting list. Cards stay hidden from each other until they're locked.</li>
+      <li>Cards lock when the countdown starts, and tick off live as triple j plays songs. An artist square ticks when any song crediting them is played (features count).</li>
+      <li>Late? You can still join during the countdown. Lock in your cards and anything played from then on counts.</li>
+      <li>First to get a full row, column or diagonal wins. There's a winner for each card.</li>
     </ol>
     <p class="footer">An unofficial game for friends. Not affiliated with triple j or the ABC.</p>
   </div>`;
@@ -167,21 +188,22 @@ function renderHome() {
   };
 }
 
+
 // ---------------------------------------------------------------- game ----
 async function openGame(code) {
   if (S.code !== code) {
-    Object.assign(S, { code, data: null, board: null, sel: null, tab: 'board', seenPlayed: new Set(), q: '', hostQ: '' });
+    Object.assign(S, { code, data: null, boards: null, sel: null, tab: 'board', sheet: 'songs', seenHits: new Set(), q: '', hostQ: '' });
   }
   app.innerHTML = `<div class="wrap"><header class="top"><a class="brand" href="#/">HOTTEST 100 <span>BINGO</span></a></header><p class="muted">Loading…</p></div>`;
   try {
-    await Promise.all([loadSongs(), refresh(true)]);
+    await Promise.all([loadCatalog(), refresh(true)]);
   } catch (err) {
     app.innerHTML = `<div class="wrap"><header class="top"><a class="brand" href="#/">HOTTEST 100 <span>BINGO</span></a></header><div class="card"><p>${esc(err.message)}</p><a href="#/">Back home</a></div></div>`;
     return;
   }
   // Joined via the home form? Join automatically.
   const pending = sessionStorage.getItem('pendingName');
-  if (pending && !S.data.me && !S.data.countdown.locked) {
+  if (pending && !S.data.me) {
     sessionStorage.removeItem('pendingName');
     await join(pending);
   }
@@ -197,9 +219,15 @@ function schedule() {
   const live = c && now > c.start - 15 * 60e3 && now < c.end + 2 * 3600e3;
   S.timer = setInterval(async () => {
     if (document.hidden) return;
-    try { await refresh(); render(); } catch {}
+    // Don't redraw under someone who is mid-search in the picker.
+    const typing = document.activeElement?.id === 'q' || document.activeElement?.id === 'hq';
+    try { await refresh(); if (!typing) render(); } catch {}
   }, live ? 15000 : 60000);
 }
+
+const myPlayer = () => S.data.players.find((p) => p.id === S.data.me);
+const editable = () => { const me = myPlayer(); return !!me && me.lockedAt == null; };
+const hitKey = (sheet, id) => `${sheet}:${id}`;
 
 async function refresh(first = false) {
   const g = store.game(S.code) || {};
@@ -208,21 +236,24 @@ async function refresh(first = false) {
   if (g.adminToken) qs.set('admin', g.adminToken);
   const data = await api(`/games/${S.code}?${qs}`);
   S.skewMs = data.now - Date.now();
-  const wasLocked = S.data?.countdown.locked;
+  const wasStarted = S.data?.countdown.started;
   S.data = data;
   store.setGame(S.code, { name: data.game.name });
-  const me = data.players.find((p) => p.id === data.me);
-  // Keep local edits while editing; otherwise sync from server.
-  if (me && (!S.board || data.countdown.locked)) S.board = me.board.slice();
+  const me = myPlayer();
+  // Keep local edits while editing; otherwise sync from the server.
+  if (me && (!S.boards || me.lockedAt != null)) S.boards = { songs: me.songs.board.slice(), artists: me.artists.board.slice() };
   if (first) {
-    S.seenPlayed = new Set(data.played.map((p) => p.songId));
-    if (data.countdown.locked) S.tab = me ? 'board' : 'leaderboard';
+    for (const p of data.players) for (const sh of ['songs', 'artists'])
+      (p[sh].cells || []).forEach((c, i) => c && S.seenHits.add(hitKey(sh, p[sh].board[i])));
   }
-  if (!wasLocked && data.countdown.locked && !first) toast('The countdown has started! Boards are locked.');
-  // Bingo celebration (once per game).
-  if (me && me.bingoAt && !store.game(S.code)?.celebrated) {
-    store.setGame(S.code, { celebrated: true });
-    setTimeout(() => { confetti(); toast('BINGO! You got a line! 🎉'); }, 300);
+  if (!wasStarted && data.countdown.started && !first) toast('The countdown has started! Cards are locked.');
+  // Bingo celebration, once per card.
+  if (me) for (const sh of ['songs', 'artists']) {
+    const flag = `celebrated_${sh}`;
+    if (me[sh].bingoAt && !store.game(S.code)?.[flag]) {
+      store.setGame(S.code, { [flag]: true });
+      setTimeout(() => { confetti(); toast(`BINGO on your ${SHEETS[sh].noun} card! 🎉`); }, 300);
+    }
   }
 }
 
@@ -230,9 +261,26 @@ async function join(name) {
   try {
     const r = await api(`/games/${S.code}/players`, { method: 'POST', body: { name } });
     store.setGame(S.code, { playerId: r.playerId, playerToken: r.playerToken });
-    S.board = null;
+    S.boards = null;
+    S.tab = 'board';
     await refresh();
-    toast(`Welcome, ${name}! Now fill your board.`);
+    toast(S.data.countdown.started ? `Welcome, ${name}! Fill your cards, then lock them in.` : `Welcome, ${name}! Now fill your cards.`);
+  } catch (err) { toast(err.message); }
+}
+
+async function lockIn() {
+  const empty = ['songs', 'artists'].map((sh) => 25 - S.boards[sh].filter(Boolean).length);
+  const msg = empty.some(Boolean)
+    ? `You still have ${empty[0]} empty song square(s) and ${empty[1]} empty artist square(s). Empty squares can never tick.\n\nLock in anyway?`
+    : 'Lock in your cards? You can\'t change them afterwards. Only songs played from now on count for you.';
+  if (!confirm(msg)) return;
+  await flushSave();
+  const g = store.game(S.code);
+  try {
+    await api(`/games/${S.code}/players/${g.playerId}/lock`, { method: 'POST', body: { token: g.playerToken } });
+    await refresh();
+    render();
+    toast('Locked in! Anything played from now on counts for you.');
   } catch (err) { toast(err.message); }
 }
 
@@ -241,27 +289,44 @@ function tickClock() {
   if (!el || !S.data) return;
   const c = S.data.countdown;
   const now = Date.now() + S.skewMs;
-  if (!c.locked && now >= c.start) { refresh().then(() => { render(); schedule(); }); return; }
+  if (!c.started && now >= c.start) { refresh().then(() => { render(); schedule(); }); return; }
   el.textContent = fmtLeft(c.start - now);
 }
 
-function myPlayer() { return S.data.players.find((p) => p.id === S.data.me); }
-function playedMap() { return new Map(S.data.played.map((p) => [p.songId, p])); }
+// Rank players on one card: earliest bingo, then most ticks, then best line.
+function ranked(sheet) {
+  return S.data.players
+    .filter((p) => p.lockedAt != null)
+    .sort((a, b) => (a[sheet].bingoAt ?? Infinity) - (b[sheet].bingoAt ?? Infinity) ||
+      b[sheet].hits - a[sheet].hits || b[sheet].best - a[sheet].best || a.name.localeCompare(b.name));
+}
+
+// Rough countdown position someone locked in at, e.g. "from #63".
+function lockPos(p) {
+  if (!p.late || p.lockedAt == null) return null;
+  const n = S.data.timeline.filter((t) => t.at < p.lockedAt).length;
+  return Math.max(1, 100 - n);
+}
+
+function sheetSwitch(attr, current, counts) {
+  return `<div class="seg">${Object.entries(SHEETS).map(([k, sh]) =>
+    `<button class="${current === k ? 'on' : ''}" data-${attr}="${k}">${sh.icon} ${sh.label}${counts ? ` <span class="muted">${counts[k]}</span>` : ''}</button>`).join('')}</div>`;
+}
 
 function render() {
   if (!S.data) return;
   const d = S.data;
   const me = myPlayer();
-  const locked = d.countdown.locked;
+  const started = d.countdown.started;
   document.title = `${d.game.name} · Hottest 100 Bingo`;
-  const tabs = me ? [['board', 'My board']] : locked ? [] : [['board', 'Join']];
-  if (locked) tabs.push(['leaderboard', 'Leaderboard'], ['played', 'Played']);
+  const tabs = [['board', me ? 'My cards' : 'Join']];
+  if (started) tabs.push(['leaderboard', 'Leaderboard'], ['played', 'Played']);
   else tabs.push(['players', `Players (${d.players.length})`]);
   if (d.isAdmin) tabs.push(['host', 'Host tools']);
   if (!tabs.some(([k]) => k === S.tab)) S.tab = tabs[0][0];
 
-  const winners = locked ? d.players.filter((p) => p.bingoAt) : [];
-  const first = winners[0];
+  const winners = started ? ['songs', 'artists'].map((sh) => [sh, ranked(sh).find((p) => p[sh].bingoAt)]).filter(([, p]) => p) : [];
+  const late = me && started && me.lockedAt == null;
 
   app.innerHTML = `
   <div class="wrap">
@@ -271,19 +336,21 @@ function render() {
     </header>
     <div class="gamehead">
       <h1>${esc(d.game.name)}</h1>
-      <div class="sub">${locked
-        ? `Countdown started ${fmtDate(d.countdown.start)} · ${d.played.length} songs from the list played so far${d.countdown.lastPoll ? ` · updated ${fmtTime(Date.parse(d.countdown.lastPoll))}` : ''}`
+      <div class="sub">${started
+        ? `Countdown started ${fmtDate(d.countdown.start)} · ${d.timeline.length} songs played so far${d.countdown.lastPoll ? ` · updated ${fmtTime(Date.parse(d.countdown.lastPoll))}` : ''}`
         : `Countdown starts ${fmtDate(d.countdown.start)}`}</div>
     </div>
     <div class="mt"></div>
-    ${first ? `<div class="banner win"><div><b>🏆 BINGO! ${esc(first.name)}</b> got the first line at ${fmtTime(first.bingoAt)}${winners.length > 1 ? ` · ${winners.length - 1} more since` : ''}</div></div>` : ''}
-    ${!locked ? `<div class="banner"><div>Boards lock in <b class="clock" id="clock">${fmtLeft(d.countdown.start - Date.now() - S.skewMs)}</b></div><div class="sub">Other players' boards stay hidden until then.</div></div>` : ''}
+    ${winners.length ? `<div class="banner win"><div>${winners.map(([sh, p]) => `<div><b>🏆 ${SHEETS[sh].label} BINGO: ${esc(p.name)}</b> at ${fmtTime(p[sh].bingoAt)}</div>`).join('')}</div></div>` : ''}
+    ${!started ? `<div class="banner"><div>Cards lock in <b class="clock" id="clock">${fmtLeft(d.countdown.start - Date.now() - S.skewMs)}</b></div><div class="sub">Other players' cards stay hidden until then.</div></div>` : ''}
+    ${late ? `<div class="banner late"><div><b>You're joining mid-countdown.</b> Fill both cards, then lock them in. Only songs played after you lock in will count for you.</div><button class="btn" id="lockin">Lock in my cards</button></div>` : ''}
     <nav class="tabs">${tabs.map(([k, l]) => `<button class="tab ${S.tab === k ? 'on' : ''}" data-tab="${k}">${l}</button>`).join('')}</nav>
     <main id="view"></main>
     <p class="footer">An unofficial game for friends. Not affiliated with triple j or the ABC.<br/>Songs tick off from triple j's public "recently played" feed.</p>
   </div>`;
 
   $('#invite').onclick = () => copy(`${location.origin}/#/g/${d.game.code}`, 'Invite link copied, send it to your friends');
+  if ($('#lockin')) $('#lockin').onclick = lockIn;
   app.querySelectorAll('[data-tab]').forEach((b) => (b.onclick = () => { S.tab = b.dataset.tab; render(); }));
 
   const view = $('#view');
@@ -293,202 +360,245 @@ function render() {
   else if (S.tab === 'played') renderPlayed(view);
   else if (S.tab === 'host') renderHost(view);
 
-  // Mark newly played songs as seen (after the pop animation is rendered).
-  for (const p of d.played) S.seenPlayed.add(p.songId);
+  // Hits rendered so far don't pop again.
+  for (const p of d.players) for (const sh of ['songs', 'artists'])
+    (p[sh].cells || []).forEach((c, i) => c && S.seenHits.add(hitKey(sh, p[sh].board[i])));
 }
 
 function renderJoin(view) {
-  if (S.data.countdown.locked) {
-    view.innerHTML = `<div class="card">The countdown has started, so it's too late to join. Check out the <a href="#" data-go="leaderboard">leaderboard</a>.</div>`;
-    view.querySelector('[data-go]').onclick = (e) => { e.preventDefault(); S.tab = 'leaderboard'; render(); };
-    return;
-  }
+  const started = S.data.countdown.started;
   view.innerHTML = `
-    <form class="card" id="joinform" style="max-width:420px">
+    <form class="card" id="joinform" style="max-width:460px">
       <h2 style="margin-top:0">Join ${esc(S.data.game.name)}</h2>
+      ${started ? `<p class="sub">The countdown has already started, but you can still play. Songs that have already been played won't count for you.</p>` : ''}
       <div class="field"><label for="jn">Your name</label><input class="input" id="jn" maxlength="40" required placeholder="Your name" /></div>
       <button class="btn">Join game</button>
-      <p class="sub">Already joined on another device? Open your personal link from that device (under "My board").</p>
+      <p class="sub">Already joined on another device? Open your personal link from that device (under "My cards").</p>
     </form>`;
   $('#joinform').onsubmit = async (e) => { e.preventDefault(); await join($('#jn').value.trim()); render(); };
 }
 
 // --------------------------------------------------------- board view ----
-function cellHTML(id, i, { editable, played, lineCells, mini }) {
-  const s = id ? songs.get(id) : null;
-  if (!s) return `<div class="cell empty ${editable ? 'edit' : ''} ${S.sel === i && editable ? 'sel' : ''}" data-cell="${i}">${editable ? '+' : ''}</div>`;
-  const p = played?.get(id);
-  const isNew = p && !S.seenPlayed.has(id);
-  const cls = ['cell', editable && 'edit', S.sel === i && editable && 'sel', p && 'hit', lineCells?.has(i) && 'line', isNew && !mini && 'new'].filter(Boolean).join(' ');
-  return `<div class="${cls}" data-cell="${i}" title="${esc(s.title)} by ${esc(s.artist)}${p ? ` (played ${fmtTime(p.at)})` : ''}">
-    ${p ? `<span class="pos">${p.pos ? '#' + p.pos : '✓'}</span>` : ''}
-    <div class="t">${esc(s.title.replace(/\s*\[triple j Like A Version.*?\]/i, ' (LAV)'))}</div>
-    <div class="a">${esc(s.artist)}</div>
-    ${editable ? `<button class="x" data-rm="${i}" aria-label="Remove">✕</button>` : ''}
+// hit: {at, pos} for songs, {at, n} for artists, or null.
+function cellHTML(sheet, id, i, { edit, hit, lineCells, mini }) {
+  const sh = SHEETS[sheet];
+  const item = id ? sh.get(id) : null;
+  if (!item) return `<div class="cell empty ${edit ? 'edit' : ''} ${S.sel === i && edit ? 'sel' : ''}" data-cell="${i}">${edit ? '+' : ''}</div>`;
+  const isNew = hit && !S.seenHits.has(hitKey(sheet, id));
+  const cls = ['cell', sheet === 'artists' && 'artist', edit && 'edit', S.sel === i && edit && 'sel', hit && 'hit', lineCells?.has(i) && 'line', isNew && !mini && 'new'].filter(Boolean).join(' ');
+  const tag = hit ? (sheet === 'songs' ? (hit.pos ? '#' + hit.pos : '✓') : hit.n > 1 ? `✓ ×${hit.n}` : '✓') : '';
+  return `<div class="${cls}" data-cell="${i}" title="${esc(sh.title(item))}${sheet === 'songs' ? ` by ${esc(item.artist)}` : ''}${hit ? ` (first counted ${fmtTime(hit.at)})` : ''}">
+    ${hit ? `<span class="pos">${tag}</span>` : ''}
+    <div class="t">${esc(sh.title(item))}</div>
+    ${sheet === 'songs' ? `<div class="a">${esc(item.artist)}</div>` : ''}
+    ${edit ? `<button class="x" data-rm="${i}" aria-label="Remove">✕</button>` : ''}
   </div>`;
 }
 
-function boardHTML(board, opts) {
-  return `<div class="board">${board.map((id, i) => cellHTML(id, i, opts)).join('')}</div>`;
+function boardHTML(sheet, board, opts = {}) {
+  return `<div class="board">${board.map((id, i) => cellHTML(sheet, id, i, { ...opts, hit: opts.cells?.[i] })).join('')}</div>`;
 }
 
 function renderBoardTab(view) {
-  const d = S.data;
   const me = myPlayer();
-  const locked = d.countdown.locked;
-  const played = playedMap();
-  const g = store.game(S.code);
-  const personal = `${location.origin}/#/g/${S.code}?p=${g.playerId}&t=${g.playerToken}${g.adminToken ? `&a=${g.adminToken}` : ''}`;
-
-  if (locked) {
-    const lineCells = new Set((me.lines || []).flatMap((l) => l.cells));
-    const rank = d.players.findIndex((p) => p.id === me.id) + 1;
+  const counts = { songs: `${S.boards.songs.filter(Boolean).length}/25`, artists: `${S.boards.artists.filter(Boolean).length}/25` };
+  if (!editable()) {
+    const sheet = S.sheet;
+    const p = me[sheet];
+    const lineCells = new Set((p.lines || []).flatMap((l) => l.cells));
+    const rank = ranked(sheet).findIndex((x) => x.id === me.id) + 1;
+    const away = !p.bingoAt && p.best === 4 ? oneAway(me, sheet) : [];
+    const from = lockPos(me);
     view.innerHTML = `
+      ${sheetSwitch('sheet', sheet, { songs: `${me.songs.hits}/25`, artists: `${me.artists.hits}/25` })}
       <div class="boardlayout">
-        <div>${boardHTML(S.board, { editable: false, played, lineCells })}</div>
+        <div>${boardHTML(sheet, S.boards[sheet], { cells: p.cells, lineCells })}</div>
         <div class="card">
-          <div class="section-title" style="margin-top:0">Your game</div>
-          <p style="font-size:28px;margin:0;font-family:var(--display)">${me.bingoAt ? 'BINGO! 🎉' : `${me.hits}/25 ticked`}</p>
-          <p class="muted">${me.bingoAt ? `Line completed at ${fmtTime(me.bingoAt)}. ` : ''}Best line: ${me.best}/5 · Rank ${rank} of ${d.players.length}</p>
-          ${!me.bingoAt && me.best === 4 ? `<p><b>One away!</b> Watch out for:</p><ul>${oneAway(me).map((id) => `<li>${esc(songs.get(id)?.title)} by ${esc(songs.get(id)?.artist)}</li>`).join('')}</ul>` : ''}
+          <div class="section-title" style="margin-top:0">Your ${SHEETS[sheet].noun} card</div>
+          <p style="font-size:28px;margin:0;font-family:var(--display)">${p.bingoAt ? 'BINGO! 🎉' : `${p.hits}/25 ticked`}</p>
+          <p class="muted">${p.bingoAt ? `Line completed at ${fmtTime(p.bingoAt)}. ` : ''}Best line: ${p.best}/5 · Rank ${rank || '-'} of ${ranked(sheet).length}
+            ${from ? `<br/>You locked in at ${fmtTime(me.lockedAt)} (around #${from}); only plays from then count.` : ''}</p>
+          ${away.length ? `<p><b>One away!</b> Watch out for:</p><ul>${away.map((id) => `<li>${esc(SHEETS[sheet].title(SHEETS[sheet].get(id)))}${sheet === 'songs' ? ` by ${esc(songs.get(id).artist)}` : ''}</li>`).join('')}</ul>` : ''}
           <div class="section-title">Latest plays</div>
           ${recentPlaysHTML(5)}
         </div>
       </div>`;
+    bindSheetSwitch(view, 'sheet', (k) => { S.sheet = k; renderBoardTab(view); });
     return;
   }
 
-  const filled = S.board.filter(Boolean).length;
+  const sheet = S.sheet;
+  const board = S.boards[sheet];
+  const g = store.game(S.code);
+  const personal = `${location.origin}/#/g/${S.code}?p=${g.playerId}&t=${g.playerToken}${g.adminToken ? `&a=${g.adminToken}` : ''}`;
   view.innerHTML = `
+    ${sheetSwitch('sheet', sheet, counts)}
     <div class="boardlayout">
       <div>
-        ${boardHTML(S.board, { editable: true })}
+        ${boardHTML(sheet, board, { edit: true })}
         <div class="boardtools">
           <button class="btn ghost small" id="random">🎲 Fill empty squares</button>
           <button class="btn ghost small" id="shuffle">🔀 Shuffle</button>
           <button class="btn danger small" id="clear">Clear</button>
-          <span class="save" id="save">${filled}/25 · ${S.saveState || 'Saved'}</span>
+          <span class="save" id="save">${counts[sheet]} · ${S.saveState || 'Saved'}</span>
         </div>
-        <p class="sub">Tap a song to add it to the selected square, or the next empty one. Tap two squares to swap them. Tap a square to show its ✕ to remove it.
+        <p class="sub">${sheet === 'songs'
+          ? 'Pick 25 different songs.'
+          : 'Pick 25 different artists. A square ticks when any song crediting that artist is played, features included.'}
+          Tap a ${SHEETS[sheet].noun} to add it to the selected square, or the next empty one. Tap two squares to swap them. Tap a square to show its ✕ to remove it.
           Want to play on another device? <a href="#" id="mylink">Copy your personal link</a>.</p>
       </div>
       <div class="picker card">
-        <input class="input" id="q" placeholder="Search ${songArr.length.toLocaleString()} songs or artists…" value="${esc(S.q)}" autocomplete="off" />
+        <input class="input" id="q" placeholder="Search ${SHEETS[sheet].items().length.toLocaleString()} ${SHEETS[sheet].noun}s${sheet === 'songs' ? ' or artists' : ''}…" value="${esc(S.q)}" autocomplete="off" />
         <div class="filters">
-          ${[['all', 'All'], ['aus', '🇦🇺 Australian'], ['free', 'Not on my board']].map(([k, l]) => `<button class="chip ${S.filter === k ? 'on' : ''}" data-f="${k}">${l}</button>`).join('')}
+          ${[['all', 'All'], ['aus', '🇦🇺 Australian'], ['free', 'Not on my card']].map(([k, l]) => `<button class="chip ${S.filter === k ? 'on' : ''}" data-f="${k}">${l}</button>`).join('')}
         </div>
         <div class="songlist" id="songlist"></div>
         <div class="count" id="count"></div>
       </div>
     </div>`;
 
-  renderSongList();
-  $('#q').oninput = (e) => { S.q = e.target.value; renderSongList(); };
+  renderPicker();
+  bindSheetSwitch(view, 'sheet', (k) => { S.sheet = k; S.sel = null; S.q = ''; renderBoardTab(view); });
+  $('#q').oninput = (e) => { S.q = e.target.value; renderPicker(); };
   view.querySelectorAll('[data-f]').forEach((b) => (b.onclick = () => { S.filter = b.dataset.f; renderBoardTab(view); }));
-  $('#mylink').onclick = (e) => { e.preventDefault(); copy(personal, 'Personal link copied. Keep it private, it lets anyone edit your board.'); };
+  $('#mylink').onclick = (e) => { e.preventDefault(); copy(personal, 'Personal link copied. Keep it private, it lets anyone edit your cards.'); };
 
   view.querySelectorAll('[data-cell]').forEach((el) => (el.onclick = (e) => {
     if (e.target.closest('[data-rm]')) return;
     const i = +el.dataset.cell;
-    const jump = S.sel === null && !S.board[i] && window.innerWidth <= 820;
+    const jump = S.sel === null && !board[i] && window.innerWidth <= 820;
     if (S.sel === null) S.sel = i;
     else if (S.sel === i) S.sel = null;
     else {
-      [S.board[S.sel], S.board[i]] = [S.board[i], S.board[S.sel]];
+      [board[S.sel], board[i]] = [board[i], board[S.sel]];
       S.sel = null;
-      saveBoard();
+      saveBoards();
     }
     renderBoardTab(view);
-    // On phones the song list sits below the board: jump to it.
+    // On phones the list sits below the card: jump to it.
     if (jump) { $('.picker').scrollIntoView({ behavior: 'smooth', block: 'start' }); $('#q').focus({ preventScroll: true }); }
   }));
   view.querySelectorAll('[data-rm]').forEach((b) => (b.onclick = () => {
-    S.board[+b.dataset.rm] = 0; S.sel = null; saveBoard(); renderBoardTab(view);
+    board[+b.dataset.rm] = SHEETS[sheet].empty; S.sel = null; saveBoards(); renderBoardTab(view);
   }));
   $('#random').onclick = () => {
-    const used = new Set(S.board);
-    const pool = filteredSongs('').filter((s) => !used.has(s.id));
+    const used = new Set(board);
+    const pool = filteredItems('').filter((x) => !used.has(SHEETS[sheet].id(x)) && !alreadyPlayed(sheet, SHEETS[sheet].id(x)));
     for (let i = 0; i < 25; i++) {
-      if (S.board[i] || !pool.length) continue;
-      S.board[i] = pool.splice(Math.floor(Math.random() * pool.length), 1)[0].id;
+      if (board[i] || !pool.length) continue;
+      board[i] = SHEETS[sheet].id(pool.splice(Math.floor(Math.random() * pool.length), 1)[0]);
     }
-    saveBoard(); renderBoardTab(view);
+    saveBoards(); renderBoardTab(view);
   };
   $('#shuffle').onclick = () => {
-    for (let i = 24; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [S.board[i], S.board[j]] = [S.board[j], S.board[i]]; }
-    saveBoard(); renderBoardTab(view);
+    for (let i = 24; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [board[i], board[j]] = [board[j], board[i]]; }
+    saveBoards(); renderBoardTab(view);
   };
-  $('#clear').onclick = () => { if (confirm('Clear your whole board?')) { S.board = Array(25).fill(0); saveBoard(); renderBoardTab(view); } };
+  $('#clear').onclick = () => {
+    if (confirm(`Clear your whole ${SHEETS[sheet].noun} card?`)) { S.boards[sheet] = Array(25).fill(SHEETS[sheet].empty); saveBoards(); renderBoardTab(view); }
+  };
 }
 
-function filteredSongs(q) {
+function bindSheetSwitch(view, attr, fn) {
+  view.querySelectorAll(`[data-${attr}]`).forEach((b) => (b.onclick = () => fn(b.dataset[attr])));
+}
+
+// For late joiners: songs that have already been played can never tick, so
+// they're greyed out. (Artists can still be played again, so they stay.)
+const playedSong = (id) => S.data.played.find((p) => p.songId === id);
+const alreadyPlayed = (sheet, id) => sheet === 'songs' && S.data.countdown.started && !!playedSong(id);
+
+function filteredItems(q) {
+  const sheet = S.sheet;
   const terms = fold(q).split(/\s+/).filter(Boolean);
-  const onBoard = new Set(S.board || []);
-  return songArr.filter((s) =>
-    (S.filter !== 'aus' || s.aus) &&
-    (S.filter !== 'free' || !onBoard.has(s.id)) &&
-    terms.every((t) => s.key.includes(t)));
+  const onBoard = new Set(S.boards?.[sheet] || []);
+  return SHEETS[sheet].items().filter((x) =>
+    (S.filter !== 'aus' || x.aus) &&
+    (S.filter !== 'free' || !onBoard.has(SHEETS[sheet].id(x))) &&
+    terms.every((t) => x.search.includes(t)));
 }
 
-function renderSongList() {
+function renderPicker() {
   const list = $('#songlist');
   if (!list) return;
-  const res = filteredSongs(S.q);
-  const onBoard = new Set(S.board);
+  const sheet = S.sheet;
+  const sh = SHEETS[sheet];
+  const res = filteredItems(S.q);
+  const onBoard = new Set(S.boards[sheet]);
   const shown = res.slice(0, 300);
-  list.innerHTML = shown.map((s) => `
-    <button class="song ${onBoard.has(s.id) ? 'used' : ''}" data-song="${s.id}">
-      <div class="meta"><div class="t">${esc(s.title)}</div><div class="a">${esc(s.artist)} ${s.aus ? '<span class="tag">· AUS</span>' : ''}</div></div>
-      <span class="add">${onBoard.has(s.id) ? '✓' : '+'}</span>
-    </button>`).join('') || `<p class="muted" style="padding:12px">No songs match "${esc(S.q)}".</p>`;
-  $('#count').textContent = res.length > shown.length ? `Showing ${shown.length} of ${res.length}, search to narrow down` : `${res.length} songs`;
-  list.querySelectorAll('[data-song]').forEach((b) => (b.onclick = () => addSong(+b.dataset.song)));
+  const artistPlays = new Map(S.data.playedArtists.map((a) => [a.key, a.n]));
+  list.innerHTML = shown.map((x) => {
+    const id = sh.id(x);
+    const used = onBoard.has(id);
+    const gone = alreadyPlayed(sheet, id);
+    const note = gone ? ` <span class="tag">· played ${playedSong(id).pos ? '#' + playedSong(id).pos : 'already'}</span>`
+      : sheet === 'artists' && artistPlays.get(id) ? ` <span class="tag">· played ${artistPlays.get(id)}× so far</span>` : '';
+    return `<button class="song ${used || gone ? 'used' : ''}" data-pick="${esc(id)}" ${gone ? 'disabled' : ''}>
+      <div class="meta"><div class="t">${esc(sh.title(x))}</div><div class="a">${esc(sh.sub(x))} ${x.aus ? '<span class="tag">· AUS</span>' : ''}${note}</div></div>
+      <span class="add">${used ? '✓' : gone ? '' : '+'}</span>
+    </button>`;
+  }).join('') || `<p class="muted" style="padding:12px">Nothing matches "${esc(S.q)}".</p>`;
+  $('#count').textContent = res.length > shown.length ? `Showing ${shown.length} of ${res.length}, search to narrow down` : `${res.length} ${sh.noun}${res.length === 1 ? '' : 's'}`;
+  list.querySelectorAll('[data-pick]').forEach((b) => (b.onclick = () => addItem(sheet === 'songs' ? +b.dataset.pick : b.dataset.pick)));
 }
 
-function addSong(id) {
-  if (S.board.includes(id)) { toast('That song is already on your board'); return; }
-  let i = S.sel ?? S.board.indexOf(0);
-  if (i < 0) { toast('Board full. Select a square to replace it.'); return; }
-  S.board[i] = id;
+function addItem(id) {
+  const sheet = S.sheet;
+  const board = S.boards[sheet];
+  if (board.includes(id)) { toast(`That ${SHEETS[sheet].noun} is already on your card`); return; }
+  const i = S.sel ?? board.indexOf(SHEETS[sheet].empty);
+  if (i < 0) { toast('Card full. Select a square to replace it.'); return; }
+  board[i] = id;
   S.sel = null;
-  saveBoard();
+  saveBoards();
   const scroll = $('#songlist')?.scrollTop;
   renderBoardTab($('#view'));
   if (scroll) $('#songlist').scrollTop = scroll;
   if (S.q) $('#q').focus();
 }
 
-function saveBoard() {
+let savePromise = null;
+function saveBoards() {
   S.saveState = 'Saving…';
   clearTimeout(S.saveTimer);
-  S.saveTimer = setTimeout(async () => {
-    const g = store.game(S.code);
-    try {
-      await api(`/games/${S.code}/players/${g.playerId}`, { method: 'PUT', body: { token: g.playerToken, board: S.board } });
-      S.saveState = 'Saved';
-      const me = myPlayer();
-      if (me) { me.board = S.board.slice(); me.filled = S.board.filter(Boolean).length; }
-    } catch (err) {
-      S.saveState = 'Not saved';
-      toast(err.message);
-    }
-    const el = $('#save');
-    if (el) el.textContent = `${S.board.filter(Boolean).length}/25 · ${S.saveState}`;
-  }, 500);
+  S.saveTimer = setTimeout(() => { savePromise = doSave(); }, 500);
   const el = $('#save');
-  if (el) el.textContent = `${S.board.filter(Boolean).length}/25 · Saving…`;
+  if (el) el.textContent = `${S.boards[S.sheet].filter(Boolean).length}/25 · Saving…`;
+}
+async function doSave() {
+  const g = store.game(S.code);
+  try {
+    await api(`/games/${S.code}/players/${g.playerId}`, { method: 'PUT', body: { token: g.playerToken, board: S.boards.songs, artistBoard: S.boards.artists } });
+    S.saveState = 'Saved';
+    const me = myPlayer();
+    if (me) for (const sh of ['songs', 'artists']) { me[sh].board = S.boards[sh].slice(); me[sh].filled = S.boards[sh].filter(Boolean).length; }
+  } catch (err) {
+    S.saveState = 'Not saved';
+    toast(err.message);
+  }
+  const el = $('#save');
+  if (el) el.textContent = `${S.boards[S.sheet].filter(Boolean).length}/25 · ${S.saveState}`;
+}
+async function flushSave() {
+  if (S.saveState === 'Saving…') { clearTimeout(S.saveTimer); await doSave(); }
+  else if (savePromise) await savePromise;
 }
 
-function oneAway(p) {
-  const played = playedMap();
-  const LINES = [];
-  for (let r = 0; r < 5; r++) LINES.push([0, 1, 2, 3, 4].map((c) => r * 5 + c));
-  for (let c = 0; c < 5; c++) LINES.push([0, 1, 2, 3, 4].map((r) => r * 5 + c));
-  LINES.push([0, 6, 12, 18, 24], [4, 8, 12, 16, 20]);
+const LINES = (() => {
+  const l = [];
+  for (let r = 0; r < 5; r++) l.push([0, 1, 2, 3, 4].map((c) => r * 5 + c));
+  for (let c = 0; c < 5; c++) l.push([0, 1, 2, 3, 4].map((r) => r * 5 + c));
+  l.push([0, 6, 12, 18, 24], [4, 8, 12, 16, 20]);
+  return l;
+})();
+
+function oneAway(p, sheet) {
+  const { board, cells } = p[sheet];
   const need = new Set();
   for (const l of LINES) {
-    const missing = l.filter((i) => !played.has(p.board[i]));
-    if (missing.length === 1 && p.board[missing[0]]) need.add(p.board[missing[0]]);
+    const missing = l.filter((i) => !cells[i]);
+    if (missing.length === 1 && board[missing[0]]) need.add(board[missing[0]]);
   }
   return [...need];
 }
@@ -499,11 +609,22 @@ function recentPlaysHTML(n) {
   return `<ul class="tl">${tl.map(playItem).join('')}</ul>`;
 }
 
+// Who a play counts for: their card has it and they'd locked in by then.
+function whoHas(t) {
+  const counts = (p) => p.lockedAt != null && p.lockedAt <= t.at;
+  const bySong = t.songId ? S.data.players.filter((p) => counts(p) && p.songs.board?.includes(t.songId)).map((p) => p.name) : [];
+  const byArtist = S.data.players.filter((p) => counts(p) && t.artistKeys.some((k) => p.artists.board?.includes(k))).map((p) => p.name);
+  return { bySong, byArtist };
+}
+
 function playItem(t) {
-  const who = t.songId ? S.data.players.filter((p) => p.board?.includes(t.songId)).map((p) => p.name) : [];
+  const { bySong, byArtist } = whoHas(t);
+  const bits = [];
+  if (bySong.length) bits.push(`🎵 ${bySong.map(esc).join(', ')}`);
+  if (byArtist.length) bits.push(`🎤 ${byArtist.map(esc).join(', ')}`);
   return `<li><span class="num">${t.pos ? '#' + t.pos : ''}</span>
     <div class="meta"><div><b>${esc(t.title)}</b> · ${esc(t.artist)}</div>
-    ${t.songId ? (who.length ? `<div class="who">On ${who.length} board${who.length > 1 ? 's' : ''}: ${who.map(esc).join(', ')}</div>` : `<div class="off">Not on anyone's board</div>`) : `<div class="off">Not matched to the voting list</div>`}</div>
+    ${bits.length ? `<div class="who">${bits.join(' · ')}</div>` : `<div class="off">${t.songId ? 'Not on anyone\'s cards' : 'Not on the voting list'}</div>`}</div>
     <span class="off">${fmtTime(t.at)}</span></li>`;
 }
 
@@ -512,33 +633,45 @@ function renderPlayers(view) {
   const d = S.data;
   view.innerHTML = `
     <div class="card">
-      <div class="players">${d.players.map((p) => `<span class="pchip ${p.filled === 25 ? 'ready' : ''}">${esc(p.name)} <span class="muted">${p.filled === 25 ? '✓ ready' : `${p.filled}/25`}</span></span>`).join('')}</div>
-      <p class="sub mt">Boards are revealed when the countdown starts. Invite more friends with the link above.</p>
+      <div class="players">${d.players.map((p) => {
+        const ready = p.songs.filled === 25 && p.artists.filled === 25;
+        return `<span class="pchip ${ready ? 'ready' : ''}">${esc(p.name)} <span class="muted">${ready ? '✓ ready' : `🎵 ${p.songs.filled}/25 · 🎤 ${p.artists.filled}/25`}</span></span>`;
+      }).join('')}</div>
+      <p class="sub mt">Cards are revealed when the countdown starts. Invite more friends with the link above.</p>
     </div>`;
 }
 
 function renderLeaderboard(view) {
   const d = S.data;
-  const played = playedMap();
+  const sheet = S.sheet;
+  const list = ranked(sheet);
+  const picking = d.players.filter((p) => p.lockedAt == null);
   view.innerHTML = `
+    ${sheetSwitch('lb', sheet)}
     <div class="card" style="overflow-x:auto">
       <table class="lb">
         <tr><th></th><th>Player</th><th>Ticked</th><th>Best line</th><th>Bingo</th></tr>
-        ${d.players.map((p, i) => `<tr>
+        ${list.map((p, i) => {
+          const s = p[sheet];
+          const from = lockPos(p);
+          return `<tr>
           <td class="rank">${i + 1}</td>
-          <td><b>${esc(p.name)}</b>${p.id === d.me ? ' <span class="muted">(you)</span>' : ''}</td>
-          <td><span class="bar"><i style="width:${(p.hits / 25) * 100}%"></i></span>${p.hits}</td>
-          <td>${p.best}/5</td>
-          <td class="${p.bingoAt ? 'bingo' : 'muted'}" style="white-space:nowrap">${p.bingoAt ? `BINGO ${fmtTime(p.bingoAt)}` : 'not yet'}</td>
-        </tr>`).join('')}
+          <td><b>${esc(p.name)}</b>${p.id === d.me ? ' <span class="muted">(you)</span>' : ''}${from ? `<div class="sub">joined late, from ~#${from}</div>` : ''}</td>
+          <td><span class="bar"><i style="width:${(s.hits / 25) * 100}%"></i></span>${s.hits}</td>
+          <td>${s.best}/5</td>
+          <td class="${s.bingoAt ? 'bingo' : 'muted'}" style="white-space:nowrap">${s.bingoAt ? `BINGO ${fmtTime(s.bingoAt)}` : 'not yet'}</td>
+        </tr>`;
+        }).join('')}
       </table>
+      ${picking.length ? `<p class="sub">Still picking their cards: ${picking.map((p) => esc(p.name)).join(', ')}</p>` : ''}
     </div>
     <div class="boards">
-      ${d.players.map((p) => `<div class="card mini">
-        <h3><span>${esc(p.name)}</span><span class="muted">${p.hits}/25</span></h3>
-        ${boardHTML(p.board, { editable: false, played, lineCells: new Set((p.lines || []).flatMap((l) => l.cells)), mini: true })}
+      ${list.map((p) => `<div class="card mini">
+        <h3><span>${esc(p.name)}</span><span class="muted">${p[sheet].hits}/25</span></h3>
+        ${boardHTML(sheet, p[sheet].board, { cells: p[sheet].cells, lineCells: new Set((p[sheet].lines || []).flatMap((l) => l.cells)), mini: true })}
       </div>`).join('')}
     </div>`;
+  bindSheetSwitch(view, 'lb', (k) => { S.sheet = k; renderLeaderboard(view); });
 }
 
 function renderPlayed(view) {
@@ -550,22 +683,28 @@ function renderPlayed(view) {
 
 function renderHost(view) {
   const d = S.data;
-  const played = playedMap();
+  const sheet = S.sheet;
+  const sh = SHEETS[sheet];
+  const ticked = sheet === 'songs'
+    ? new Map(d.played.map((p) => [p.songId, p.source]))
+    : new Map(d.playedArtists.map((a) => [a.key, a.source]));
   const terms = fold(S.hostQ).split(/\s+/).filter(Boolean);
-  const res = terms.length ? songArr.filter((s) => terms.every((t) => s.key.includes(t))).slice(0, 30) : [];
+  const res = terms.length ? sh.items().filter((x) => terms.every((t) => x.search.includes(t))).slice(0, 30) : [];
   view.innerHTML = `
     <div class="card">
       <div class="section-title" style="margin-top:0">Players</div>
-      <div class="players">${d.players.map((p) => `<span class="pchip">${esc(p.name)} <span class="muted">${p.filled}/25</span>${p.id !== d.me ? `<button data-kick="${p.id}" title="Remove">✕</button>` : ''}</span>`).join('')}</div>
+      <div class="players">${d.players.map((p) => `<span class="pchip">${esc(p.name)} <span class="muted">🎵 ${p.songs.filled} · 🎤 ${p.artists.filled}${p.lockedAt == null && d.countdown.started ? ' · picking' : ''}</span>${p.id !== d.me ? `<button data-kick="${p.id}" title="Remove">✕</button>` : ''}</span>`).join('')}</div>
 
-      <div class="section-title">Fix a song manually</div>
-      <p class="sub">Songs tick off automatically from triple j's play feed. If it misses one or gets one wrong, search for the song and tick or untick it here. This only affects your game.</p>
-      <input class="input" id="hq" placeholder="Search for a song…" value="${esc(S.hostQ)}" autocomplete="off" />
-      <div class="songlist mt" style="max-height:360px">${res.map((s) => {
-        const p = played.get(s.id);
-        return `<div class="song"><div class="meta"><div class="t">${esc(s.title)}</div><div class="a">${esc(s.artist)}${p ? ` · <span style="color:var(--hit)">ticked (${p.source === 'host' ? 'by you' : 'auto'})</span>` : ''}</div></div>
-          ${p ? `<button class="btn small danger" data-mark="${s.id}" data-v="0">Untick</button>` : `<button class="btn small" data-mark="${s.id}" data-v="1">Tick</button>`}
-          <button class="btn small ghost" data-mark="${s.id}" data-v="reset" title="Go back to automatic">Auto</button></div>`;
+      <div class="section-title">Fix a tick manually</div>
+      <p class="sub">Squares tick automatically from triple j's play feed. If it misses one or gets one wrong, search for it and tick or untick it here. This only affects your game.</p>
+      ${sheetSwitch('hs', sheet)}
+      <input class="input" id="hq" placeholder="Search for ${sheet === 'songs' ? 'a song' : 'an artist'}…" value="${esc(S.hostQ)}" autocomplete="off" />
+      <div class="songlist mt" style="max-height:360px">${res.map((x) => {
+        const id = sh.id(x);
+        const src = ticked.get(id);
+        return `<div class="song"><div class="meta"><div class="t">${esc(sh.title(x))}</div><div class="a">${esc(sh.sub(x))}${src ? ` · <span style="color:var(--hit)">ticked (${src === 'host' ? 'by you' : 'auto'})</span>` : ''}</div></div>
+          ${src ? `<button class="btn small danger" data-mark="${esc(id)}" data-v="0">Untick</button>` : `<button class="btn small" data-mark="${esc(id)}" data-v="1">Tick</button>`}
+          <button class="btn small ghost" data-mark="${esc(id)}" data-v="reset" title="Go back to automatic">Auto</button></div>`;
       }).join('') || `<p class="muted" style="padding:12px">${terms.length ? 'No matches' : 'Type to search'}</p>`}</div>
 
       <div class="section-title">Your host link</div>
@@ -573,17 +712,19 @@ function renderHost(view) {
     </div>`;
   const hq = $('#hq');
   hq.oninput = (e) => { S.hostQ = e.target.value; const pos = hq.selectionStart; renderHost(view); $('#hq').focus(); $('#hq').setSelectionRange(pos, pos); };
+  bindSheetSwitch(view, 'hs', (k) => { S.sheet = k; renderHost(view); });
   const g = store.game(S.code);
   $('#hostlink').onclick = (e) => { e.preventDefault(); copy(`${location.origin}/#/g/${S.code}?p=${g.playerId}&t=${g.playerToken}&a=${g.adminToken}`, 'Host link copied'); };
   view.querySelectorAll('[data-kick]').forEach((b) => (b.onclick = async () => {
-    if (!confirm('Remove this player and their board?')) return;
+    if (!confirm('Remove this player and their cards?')) return;
     try { await api(`/games/${S.code}/players/${b.dataset.kick}`, { method: 'DELETE', headers: { 'x-admin-token': g.adminToken } }); await refresh(); render(); }
     catch (err) { toast(err.message); }
   }));
   view.querySelectorAll('[data-mark]').forEach((b) => (b.onclick = async () => {
     const v = b.dataset.v;
+    const target = sheet === 'songs' ? { songId: +b.dataset.mark } : { artistKey: b.dataset.mark };
     try {
-      await api(`/games/${S.code}/marks`, { method: 'POST', headers: { 'x-admin-token': g.adminToken }, body: { songId: +b.dataset.mark, marked: v === 'reset' ? null : v === '1' } });
+      await api(`/games/${S.code}/marks`, { method: 'POST', headers: { 'x-admin-token': g.adminToken }, body: { ...target, marked: v === 'reset' ? null : v === '1' } });
       await refresh(); render();
     } catch (err) { toast(err.message); }
   }));
